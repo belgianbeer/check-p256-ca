@@ -35,13 +35,13 @@
 # first existing file among:
 #   /etc/ssl/cert.pem                              (FreeBSD, Debian)
 #   /etc/ssl/certs/ca-certificates.crt             (Debian, Ubuntu)
-#   /usr/local/etc/ssl/certs/ca-root-nss.crt       (FreeBSD ca_root_nss)
+#   /usr/local/share/certs/ca-root-nss.crt         (FreeBSD ca_root_nss)
 set -u
 
 CA_BUNDLE=${CA_BUNDLE:-}
 if [ -z "$CA_BUNDLE" ]; then
     for _b in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt \
-              /usr/local/etc/ssl/certs/ca-root-nss.crt; do
+              /usr/local/share/certs/ca-root-nss.crt; do
         if [ -f "$_b" ]; then CA_BUNDLE=$_b; break; fi
     done
 fi

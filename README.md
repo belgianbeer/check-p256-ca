@@ -86,7 +86,7 @@ The bundle can be specified with the `CA_BUNDLE` environment variable. Without i
 
 - `/etc/ssl/cert.pem` (FreeBSD, Debian)
 - `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu)
-- `/usr/local/etc/ssl/certs/ca-root-nss.crt` (FreeBSD ca_root_nss)
+- `/usr/local/share/certs/ca-root-nss.crt` (FreeBSD ca_root_nss)
 
 If the issuer is not found in the trust store, the curve is treated as unconfirmed and the verdict becomes `CHECK NEEDED`.
 
@@ -233,7 +233,7 @@ CAバンドルは環境変数 `CA_BUNDLE` で指定できます。指定がな�
 
 - `/etc/ssl/cert.pem`（FreeBSD、Debian）
 - `/etc/ssl/certs/ca-certificates.crt`（Debian、Ubuntu）
-- `/usr/local/etc/ssl/certs/ca-root-nss.crt`（FreeBSDのca_root_nss）
+- `/usr/local/share/certs/ca-root-nss.crt`（FreeBSDのca_root_nss）
 
 発行元が信頼ストアに見つからない場合は、カーブを確認できないものとして `CHECK NEEDED` になります。
 
