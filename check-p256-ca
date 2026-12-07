@@ -1,0 +1,237 @@
+#!/bin/sh
+# check-p256-ca -- check HTTPS certificate chains for ECDSA P-256 CA keys
+#
+# Chrome stops trusting Certification Authority keys that use ECDSA
+# P-256 (secp256r1) on 2027-03-15. Any site whose certificate chain
+# includes a P-256 CA key will show a full-page warning in Chrome
+# from that date. This script checks one or more HTTPS hosts and
+# reports whether their chains are affected.
+#
+# Usage:
+#   ./check-p256-ca host1 [host2 ...]
+#   Hosts may be given as "host", "host:port", or "[ipv6]:port"
+#   (default port 443).
+#
+# Verdicts:
+#   ACTION REQUIRED        a CA certificate (or the root) uses a
+#                          P-256 key; get a replacement certificate
+#                          from a non-P-256 CA before 2027-03-15
+#   MIGRATION RECOMMENDED  the server's own key is P-256; Chrome
+#                          strongly recommends migrating it too
+#   CHECK NEEDED           the chain could not be fully checked
+#                          (connection failed, or an ECDSA root was
+#                          not found in the local trust store)
+#   OK                     no P-256 key found in the chain
+#
+# Exit status: 0 = all OK, 1 = MIGRATION RECOMMENDED somewhere,
+# 2 = CHECK NEEDED somewhere, 3 = ACTION REQUIRED somewhere.
+#
+# Requirements: POSIX sh (ash / dash / FreeBSD sh) and openssl.
+# timeout(1) is used when available.
+#
+# The root certificate is usually not sent by the server, so the
+# issuer of the topmost certificate is looked up in a local CA
+# bundle. The bundle is taken from CA_BUNDLE if set, otherwise the
+# first existing file among:
+#   /etc/ssl/cert.pem                              (FreeBSD, Debian)
+#   /etc/ssl/certs/ca-certificates.crt             (Debian, Ubuntu)
+#   /usr/local/etc/ssl/certs/ca-root-nss.crt       (FreeBSD ca_root_nss)
+set -u
+
+CA_BUNDLE=${CA_BUNDLE:-}
+if [ -z "$CA_BUNDLE" ]; then
+    for _b in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt \
+              /usr/local/etc/ssl/certs/ca-root-nss.crt; do
+        if [ -f "$_b" ]; then CA_BUNDLE=$_b; break; fi
+    done
+fi
+
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/check-p256-ca.XXXXXX") || exit 1
+trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
+
+# Optional timeout(1) wrapper (present on FreeBSD and GNU systems).
+TO=""
+command -v timeout >/dev/null 2>&1 && TO="timeout 15"
+
+# Worst verdict severity seen so far; becomes the exit status.
+worst=0
+
+# Internal functions are prefixed with "__" so they are not mistaken
+# for external commands when reading the script.
+
+# Split PEM text on stdin into $1/c001.pem, $1/c002.pem, ...
+__split_certs() {
+    awk -v dir="$1" '/BEGIN CERTIFICATE/{n++} n>0{print > (dir "/c" sprintf("%03d", n) ".pem")}'
+}
+
+# Print a short key description for cert file $1,
+# e.g. "EC P-256", "EC P-384", "RSA 2048".
+__key_desc() {
+    _kd_text=$(openssl x509 -in "$1" -noout -text 2>/dev/null)
+    case $_kd_text in
+        *id-ecPublicKey*)
+            _kd_curve=$(printf '%s\n' "$_kd_text" | awk '/NIST CURVE/{print $NF; exit}')
+            [ -z "$_kd_curve" ] && _kd_curve=$(printf '%s\n' "$_kd_text" | awk '/ASN1 OID/{print $NF; exit}')
+            printf 'EC %s\n' "${_kd_curve:-?}"
+            ;;
+        *rsaEncryption*)
+            _kd_bits=$(printf '%s\n' "$_kd_text" | sed -n 's/.*Public-Key: (\([0-9][0-9]*\) bit).*/\1/p' | head -n 1)
+            printf 'RSA %s\n' "${_kd_bits:-?}"
+            ;;
+        *)
+            printf '%s\n' "$_kd_text" | awk '/Public Key Algorithm/{print $NF; exit}'
+            ;;
+    esac
+}
+
+# Print the signature algorithm of cert file $1.
+__sig_alg() {
+    openssl x509 -in "$1" -noout -text 2>/dev/null \
+        | awk '/Signature Algorithm/{print $NF; exit}'
+}
+
+# Print the subject of cert file $1 in RFC2253 form (for matching).
+__cert_subject() {
+    openssl x509 -in "$1" -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject=//'
+}
+
+__cert_issuer() {
+    openssl x509 -in "$1" -noout -issuer -nameopt RFC2253 2>/dev/null | sed 's/^issuer=//'
+}
+
+# Look up subject $1 in the CA bundle and print its key description.
+# Returns 0 if found, 1 if not found, 2 if no bundle is available.
+__lookup_root_key() {
+    _lr_want=$1
+    _lr_dir="$tmpdir/roots"
+    [ -n "$CA_BUNDLE" ] && [ -f "$CA_BUNDLE" ] || return 2
+    if [ ! -d "$_lr_dir" ]; then
+        mkdir -p "$_lr_dir"
+        awk -v dir="$_lr_dir" '/BEGIN CERTIFICATE/{n++} n>0{print > (dir "/r" sprintf("%03d", n) ".pem")}' "$CA_BUNDLE"
+    fi
+    for _lr_f in "$_lr_dir"/r*.pem; do
+        [ -e "$_lr_f" ] || continue
+        if [ "$(__cert_subject "$_lr_f")" = "$_lr_want" ]; then
+            __key_desc "$_lr_f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+__check_host() {
+    _ch_target=$1
+    _ch_host=$_ch_target
+    _ch_port=443
+    case $_ch_target in
+        \[*\]:*)
+            _ch_host=${_ch_target%%\]:*}; _ch_host=${_ch_host#\[}
+            _ch_port=${_ch_target##*:}
+            _ch_connect="[$_ch_host]:$_ch_port"
+            ;;
+        \[*\])
+            _ch_host=${_ch_target#\[}; _ch_host=${_ch_host%\]}
+            _ch_connect="[$_ch_host]:$_ch_port"
+            ;;
+        *:*)
+            _ch_host=${_ch_target%%:*}
+            _ch_port=${_ch_target##*:}
+            _ch_connect="$_ch_host:$_ch_port"
+            ;;
+        *)
+            _ch_connect="$_ch_host:$_ch_port"
+            ;;
+    esac
+    # SNI is only valid for DNS names, not for IP literals.
+    _ch_sni=""
+    case $_ch_host in
+        *:*) ;;                                        # IPv6 literal
+        *[!0-9.]*) _ch_sni="-servername $_ch_host" ;;  # DNS name
+        *) ;;                                          # IPv4 literal
+    esac
+    printf '=== %s:%s ===\n' "$_ch_host" "$_ch_port"
+    _ch_dir="$tmpdir/$(printf '%s' "$_ch_host" | tr ':' '_')-$_ch_port"
+    mkdir -p "$_ch_dir"
+    # $_ch_sni is intentionally unquoted: it is either empty or two words.
+    $TO openssl s_client -connect "$_ch_connect" $_ch_sni -showcerts </dev/null 2>/dev/null \
+        | __split_certs "$_ch_dir"
+    set -- "$_ch_dir"/c*.pem
+    if [ ! -e "$1" ]; then
+        printf '  connection failed (no certificate received)\n'
+        printf '  verdict: CHECK NEEDED\n\n'
+        [ "$worst" -lt 2 ] && worst=2
+        return
+    fi
+    _ch_i=0
+    _ch_verdict="OK"
+    _ch_top_subj=""; _ch_top_issuer=""; _ch_top_sig=""
+    for _ch_f in "$@"; do
+        _ch_i=$((_ch_i + 1))
+        _ch_subj=$(__cert_subject "$_ch_f")
+        _ch_iss=$(__cert_issuer "$_ch_f")
+        _ch_key=$(__key_desc "$_ch_f")
+        _ch_sig=$(__sig_alg "$_ch_f")
+        if [ "$_ch_i" -eq 1 ]; then _ch_role="server cert"; else _ch_role="CA cert"; fi
+        printf '  [%s] %s\n' "$_ch_role" "$_ch_subj"
+        printf '      key: %s / signature: %s / issuer: %s\n' "$_ch_key" "$_ch_sig" "$_ch_iss"
+        if [ "$_ch_i" -eq 1 ] && [ "$_ch_key" = "EC P-256" ]; then
+            printf '      -> server key is P-256 (Chrome strongly recommends migrating)\n'
+            [ "$_ch_verdict" = "OK" ] && _ch_verdict="MIGRATION RECOMMENDED"
+        fi
+        if [ "$_ch_i" -gt 1 ] && [ "$_ch_key" = "EC P-256" ]; then
+            printf '      -> MATCH: P-256 CA key (Chrome warning page from 2027-03-15)\n'
+            _ch_verdict="ACTION REQUIRED"
+        fi
+        _ch_top_subj=$_ch_subj; _ch_top_issuer=$_ch_iss; _ch_top_sig=$_ch_sig
+    done
+    # The root is usually not sent; check the topmost issuer instead.
+    if [ "$_ch_top_subj" = "$_ch_top_issuer" ]; then
+        printf '  [root] self-signed, no lookup needed\n'
+    else
+        case $_ch_top_sig in
+            ecdsa-with-SHA256|ecdsa-with-SHA384|ecdsa-with-SHA512)
+                _ch_rk=$(__lookup_root_key "$_ch_top_issuer")
+                _ch_rc=$?
+                if [ "$_ch_rc" -eq 0 ]; then
+                    printf '  [root] %s (matched in trust store)\n' "$_ch_top_issuer"
+                    printf '      key: %s\n' "$_ch_rk"
+                    if [ "$_ch_rk" = "EC P-256" ]; then
+                        printf '      -> MATCH: root has a P-256 CA key\n'
+                        _ch_verdict="ACTION REQUIRED"
+                    fi
+                elif [ "$_ch_rc" -eq 2 ]; then
+                    printf '  [root] %s signed with ECDSA, but no CA bundle available to confirm the curve\n' "$_ch_top_issuer"
+                    [ "$_ch_verdict" = "OK" ] && _ch_verdict="CHECK NEEDED"
+                else
+                    printf '  [root] %s signed with ECDSA, not found in trust store (curve unconfirmed)\n' "$_ch_top_issuer"
+                    [ "$_ch_verdict" = "OK" ] && _ch_verdict="CHECK NEEDED"
+                fi
+                ;;
+            *RSAEncryption|RSASSA-PSS)
+                printf '  [root] %s signed with RSA (no P-256 concern)\n' "$_ch_top_issuer"
+                ;;
+            ED25519|ED448)
+                printf '  [root] %s signed with %s (no P-256 concern)\n' "$_ch_top_issuer" "$_ch_top_sig"
+                ;;
+            *)
+                printf '  [root] %s: unrecognized signature algorithm %s\n' "$_ch_top_issuer" "$_ch_top_sig"
+                [ "$_ch_verdict" = "OK" ] && _ch_verdict="CHECK NEEDED"
+                ;;
+        esac
+    fi
+    printf '  verdict: %s\n\n' "$_ch_verdict"
+    case $_ch_verdict in
+        "ACTION REQUIRED")        _ch_sev=3 ;;
+        "CHECK NEEDED")           _ch_sev=2 ;;
+        "MIGRATION RECOMMENDED")  _ch_sev=1 ;;
+        *)                        _ch_sev=0 ;;
+    esac
+    [ "$worst" -lt "$_ch_sev" ] && worst=$_ch_sev
+}
+
+if [ $# -eq 0 ]; then
+    printf 'usage: %s host1 [host2 ...]\n' "$0" >&2
+    exit 1
+fi
+for _t in "$@"; do __check_host "$_t"; done
+exit $worst
