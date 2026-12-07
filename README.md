@@ -90,6 +90,45 @@ The bundle can be specified with the `CA_BUNDLE` environment variable. Without i
 
 If the issuer is not found in the trust store, the curve is treated as unconfirmed and the verdict becomes `CHECK NEEDED`.
 
+## Affected CAs and what to do
+
+The distrust applies to CA keys (root, intermediate, and cross-signed certificates), regardless of when the certificate was issued or when it expires. More than 99% of affected certificates are expected to expire before the deadline; the remaining risk is in setups that do not fix themselves through automatic renewal, such as manually pinned chains, long-lived certificates, and ACME configurations that prefer a specific chain. Private CAs added to a local trust store are out of scope.
+
+As of 2026-12-03, a CCADB analysis counted 340 CA certificates with P-256 keys (337 intermediates and 3 roots) across 8 CA owners. The main issuers of affected certificates are:
+
+| Issuing CA | Share of affected certificates |
+| --- | --- |
+| Google Trust Services WE1 | 65% |
+| ZeroSSL ECC DV SSL CA 2 (Sectigo) | 20% |
+| Sectigo Public Server Authentication CA DV E36 | 8% |
+| Cloudflare TLS Issuing ECC CA 4 (SSL.com) | 5% |
+
+The affected roots are Amazon Root CA 3, GlobalSign ECC Root CA - R4, and e-Szigno Root CA 2017. Google Trust Services and iTrusChina have no surviving ECDSA intermediates; GTS has paused ECDSA issuance and recommends migrating to RSA (GTS R1). Amazon provides a P-384 alternative for each of its P-256 intermediates.
+
+Let's Encrypt is not affected (its ECDSA roots and intermediates are all P-384, and its RSA chains are fine), and neither are GoDaddy or Microsoft.
+
+### If you get ACTION REQUIRED
+
+1. Identify which CA certificate is P-256 (the line marked `-> MATCH` in the output)
+2. Reissue the certificate on a non-P-256 chain
+   - With Let's Encrypt, either RSA or ECDSA (P-384 chain) is fine
+   - For Sectigo / ZeroSSL ECDSA certificates, consider switching to an RSA certificate or specifying a P-384 chain
+   - For GTS (such as Google-managed certificates), move to RSA for now
+   - For Amazon ACM EC certificates, check switching to a P-384 chain (Root CA 4 family)
+3. If your ACME client pins or prefers a specific chain, make sure that setting is not holding on to a P-256 chain
+4. Check manually installed intermediate certificate files on the server; reissuing does not help if the old intermediate file is left in place
+5. Re-run check-p256-ca after the change and confirm the verdict becomes OK
+
+### If you get MIGRATION RECOMMENDED
+
+This only means the server key is P-256; it is not blocked on 2027-03-15. Chrome strongly recommends migrating, and restrictions may extend to leaf keys in the future, so consider switching to P-384 or RSA at the next renewal.
+
+### References
+
+- Google Security Blog: https://blog.google/security/keeping-https-connections-safe-in-chrome/
+- CCADB analysis by Ryan Hurst: https://dev.to/alanwest/chrome-p-256-certificate-distrust-how-to-check-your-chain-googles-fails-too-160g
+- CSA Labs dependency analysis: https://labs.cloudsecurityalliance.org/research/csa-research-note-chrome-p256-ca-distrust-pki-dependency-202/
+
 ## Limitations
 
 - Run the script from an environment that can make direct TLS connections to the target hosts (a proxy may substitute certificates)
@@ -197,6 +236,45 @@ CAバンドルは環境変数 `CA_BUNDLE` で指定できます。指定がな�
 - `/usr/local/etc/ssl/certs/ca-root-nss.crt`（FreeBSDのca_root_nss）
 
 発行元が信頼ストアに見つからない場合は、カーブを確認できないものとして `CHECK NEEDED` になります。
+
+## 該当するCAと対応
+
+対象はCAの鍵（ルート・中間・クロス署名証明書）で、発行時期・有効期限にかかわらず適用されます。該当証明書の99%以上は期限前に失効する見込みで、残るリスクは手作業で固定したチェーン、長期有効な証明書、特定チェーンを優先するACME設定など「自動更新で勝手に直らない」ものです。プライベートCA（自前で信頼ストアに追加したもの）は対象外です。
+
+2026-12-03時点のCCADB分析では、P-256鍵を持つCA証明書は340件（中間337＋ルート3）、CAオーナーは8社です。該当証明書の主な発行元は次の通りです。
+
+| 発行CA | 該当証明書に占める割合 |
+| --- | --- |
+| Google Trust Services WE1 | 65% |
+| ZeroSSL ECC DV SSL CA 2（Sectigo） | 20% |
+| Sectigo Public Server Authentication CA DV E36 | 8% |
+| Cloudflare TLS Issuing ECC CA 4（SSL.com） | 5% |
+
+該当ルートは Amazon Root CA 3、GlobalSign ECC Root CA - R4、e-Szigno Root CA 2017 です。Google Trust Services と iTrusChina は生き残るECDSA中間CAがなく、GTSはECDSA証明書の発行を一時停止してRSA（GTS R1）への移行を推奨しています。Amazon は P-256 中間CAごとに P-384 の代替中間CAがあります。
+
+Let's Encrypt は該当しません（ECDSAのルート・中間はすべてP-384で、RSAチェーンも問題ありません）。GoDaddy、Microsoft も該当なしです。
+
+### ACTION REQUIRED が出たら
+
+1. どのCA証明書がP-256かを特定する（出力で `-> MATCH` が付いた行）
+2. P-256でないチェーンで再発行する
+   - Let's Encrypt なら RSA でも ECDSA（P-384チェーン）でも可
+   - Sectigo / ZeroSSL のECDSA証明書は、RSA証明書への切り替え、またはP-384チェーン指定を検討
+   - GTS（Googleマネージド証明書など）は当面RSAへ
+   - Amazon ACM のEC証明書は P-384 チェーン（Root CA 4系）への切り替えを確認
+3. ACMEクライアントでチェーンを固定・優先指定している場合は、その設定がP-256チェーンを掴んでいないか確認する
+4. サーバーに手作業で設置した中間証明書ファイルが古いままになっていないか確認する。再発行しても中間証明書の差し替えを忘れると直らない
+5. 差し替え後に check-p256-ca を再実行して OK になることを確認する
+
+### MIGRATION RECOMMENDED が出たら
+
+サーバー鍵がP-256という意味で、2027-03-15の遮断対象ではありません。Chromeは移行を強く推奨しており、将来リーフ鍵にも制限が広がる可能性が示唆されているため、次回更新時にP-384またはRSAへの切り替えを検討する程度でよいでしょう。
+
+### 参考
+
+- Google公式ブログ：https://blog.google/security/keeping-https-connections-safe-in-chrome/
+- Ryan Hurst による CCADB 分析：https://dev.to/alanwest/chrome-p-256-certificate-distrust-how-to-check-your-chain-googles-fails-too-160g
+- CSA Labs による依存関係の分析：https://labs.cloudsecurityalliance.org/research/csa-research-note-chrome-p256-ca-distrust-pki-dependency-202/
 
 ## 制限事項
 
